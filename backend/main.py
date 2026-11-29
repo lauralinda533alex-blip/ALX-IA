@@ -1,20 +1,25 @@
 import base64
 import datetime as dt
+import io
 import json
 import re
 import uuid
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from pypdf import PdfReader
 
+from routers import productivity, voice
+from services import actions
 from services import groq_service as llm
 from services import hf_service
 from services import memory as mem
-from services.config import ALLOWED_EMAILS, FRONTEND_URL, HF_TOKEN, LANG_NAMES, TAVILY_API_KEY
-from services.prompts import SEARCH_DECISION_PROMPT, build_system_prompt
-from services.supabase_client import db, get_user
+from services.auth import current_user
+from services.config import FRONTEND_URL, HF_TOKEN, LANG_NAMES, TAVILY_API_KEY
+from services.prompts import build_system_prompt
+from services.supabase_client import db
 from services.tavily_service import tavily_search
 
 app = FastAPI(title="ALX-IA API")
@@ -26,26 +31,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(productivity.router)
+app.include_router(voice.router)
 
 BUCKET = "uploads"
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_PDF_BYTES = 10 * 1024 * 1024
+DOC_CHARS = 12000  # texto do PDF enviado ao modelo no pedido actual
+DOC_CHARS_HISTORY = 6000  # nas mensagens seguintes da mesma conversa
 EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
-
-
-# ---------- auth ----------
-def current_user(authorization: str = Header(None)):
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "Sem autenticação")
-    token = authorization.split(" ", 1)[1]
-    try:
-        user = get_user(token)
-    except Exception:
-        raise HTTPException(401, "Token inválido")
-    if not user:
-        raise HTTPException(401, "Token inválido")
-    if ALLOWED_EMAILS and (user.email or "").lower() not in ALLOWED_EMAILS:
-        raise HTTPException(403, "Utilizador não autorizado")
-    return user
 
 
 def sse(obj: dict) -> str:
@@ -56,6 +50,7 @@ def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
+# ---------- anexos ----------
 def parse_image(data_url: str) -> tuple[str, bytes]:
     m = re.match(r"^data:(image/(?:jpeg|png|webp));base64,(.+)$", data_url, re.S)
     if not m:
@@ -69,6 +64,56 @@ def parse_image(data_url: str) -> tuple[str, bytes]:
     return m.group(1), raw
 
 
+def parse_pdf(data_url: str) -> bytes:
+    m = re.match(r"^data:application/pdf;base64,(.+)$", data_url, re.S)
+    if not m:
+        raise HTTPException(400, "PDF inválido")
+    try:
+        raw = base64.b64decode(m.group(1), validate=False)
+    except Exception:
+        raise HTTPException(400, "PDF inválido")
+    if len(raw) > MAX_PDF_BYTES:
+        raise HTTPException(413, "PDF demasiado grande (máx. 10 MB)")
+    return raw
+
+
+def pdf_text(raw: bytes, limit: int) -> str:
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        out, total = [], 0
+        for page in reader.pages[:80]:
+            t = (page.extract_text() or "").strip()
+            if t:
+                out.append(t)
+                total += len(t)
+            if total >= limit:
+                break
+        return "\n\n".join(out)[:limit]
+    except Exception as e:
+        print("pdf error:", repr(e)[:300])
+        return ""
+
+
+def store_upload(uid: str, cid: str, kind: str, data: bytes, mime: str, ext: str) -> str | None:
+    path = f"{uid}/{uuid.uuid4().hex}.{ext}"
+    try:
+        db.storage.from_(BUCKET).upload(path, data, {"content-type": mime})
+        db.table("uploads").insert(
+            {
+                "user_id": uid,
+                "conversation_id": cid,
+                "kind": kind,
+                "storage_path": path,
+                "mime_type": mime,
+                "size_bytes": len(data),
+            }
+        ).execute()
+        return path
+    except Exception as e:
+        print("upload error:", repr(e)[:300])
+        return None
+
+
 def signed_url(path: str) -> str | None:
     try:
         res = db.storage.from_(BUCKET).create_signed_url(path, 3600)
@@ -78,12 +123,26 @@ def signed_url(path: str) -> str | None:
         return None
 
 
+def with_context(text: str, attachments: list[dict] | None, doc_limit: int) -> str:
+    """Junta à mensagem a análise da imagem e/ou o texto do documento anexado."""
+    out = text
+    for a in attachments or []:
+        if a.get("kind") == "image" and a.get("analysis"):
+            out += f"\n\n[Imagem anexada — análise automática (usa como se tivesses visto a imagem):\n{a['analysis']}\n]"
+        elif a.get("kind") == "pdf" and a.get("text"):
+            out += f"\n\n[Documento anexado «{a.get('name', 'documento.pdf')}» — texto extraído:\n{a['text'][:doc_limit]}\n]"
+    return out
+
+
 # ---------- schemas ----------
 class ChatIn(BaseModel):
     conversation_id: str | None = None
     message: str = ""
     language: str | None = None
+    tz: str | None = None
     image: str | None = None  # data URL (jpeg/png/webp)
+    pdf: str | None = None  # data URL (application/pdf)
+    pdf_name: str | None = None
 
 
 class TitleIn(BaseModel):
@@ -183,6 +242,9 @@ def list_messages(cid: str, user=Depends(current_user)):
         img = next((a for a in atts if a.get("kind") == "image" and a.get("path")), None)
         if img:
             r["image_url"] = signed_url(img["path"])
+        pdf = next((a for a in atts if a.get("kind") == "pdf"), None)
+        if pdf:
+            r["file_name"] = pdf.get("name") or "documento.pdf"
     return rows
 
 
@@ -230,25 +292,23 @@ def delete_memory(mid: str, user=Depends(current_user)):
 
 
 # ---------- chat (streaming SSE) ----------
-def with_analysis(text: str, analysis: str | None) -> str:
-    if not analysis:
-        return text
-    return f"{text}\n\n[Imagem anexada — análise automática (usa como se tivesses visto a imagem):\n{analysis}\n]"
-
-
 @app.post("/api/chat")
 def chat(body: ChatIn, user=Depends(current_user)):
     uid = user.id
     text = body.message.strip()
-    image_mime = image_bytes = None
+    image_mime = image_bytes = pdf_bytes = None
     if body.image:
         image_mime, image_bytes = parse_image(body.image)
         text = text or "Descreve esta imagem e lê qualquer texto que apareça nela."
+    if body.pdf:
+        pdf_bytes = parse_pdf(body.pdf)
+        text = text or "Resume este documento de forma clara e destaca os pontos principais."
     if not text:
         raise HTTPException(400, "Mensagem vazia")
 
     prof = (db.table("profiles").select("language,display_name,persona").eq("id", uid).limit(1).execute().data or [{}])[0]
     lang = body.language if body.language in LANG_NAMES else (prof.get("language") or "pt-AO")
+    tz, tz_name = actions.get_tz(body.tz)
 
     cid = body.conversation_id
     if cid:
@@ -273,46 +333,41 @@ def chat(body: ChatIn, user=Depends(current_user)):
             continue
         content = r["content"]
         if r["role"] == "user":
-            img = next((a for a in (r.get("attachments") or []) if a.get("analysis")), None)
-            if img:
-                content = with_analysis(content, img["analysis"])
+            content = with_context(content, r.get("attachments"), DOC_CHARS_HISTORY)
         hist.append({"role": r["role"], "content": content})
 
     memories = mem.load(uid)
-    today = dt.datetime.now(dt.timezone.utc).strftime("%A, %d/%m/%Y")
+    now_local = dt.datetime.now(tz)
+    today = now_local.strftime("%A, %d/%m/%Y %H:%M") + f" (fuso {tz_name})"
 
     def gen():
         yield sse({"type": "start", "conversation_id": cid})
 
-        # --- visão ---
-        analysis = None
-        attachments = None
+        attachments: list[dict] = []
+
+        # --- imagem (visão) ---
         if image_bytes:
             yield sse({"type": "status", "text": "A analisar a imagem…"})
-            path = f"{uid}/{uuid.uuid4().hex}.{EXT[image_mime]}"
+            path = store_upload(uid, cid, "image", image_bytes, image_mime, EXT[image_mime])
             try:
-                db.storage.from_(BUCKET).upload(path, image_bytes, {"content-type": image_mime})
-                db.table("uploads").insert(
-                    {
-                        "user_id": uid,
-                        "conversation_id": cid,
-                        "kind": "image",
-                        "storage_path": path,
-                        "mime_type": image_mime,
-                        "size_bytes": len(image_bytes),
-                    }
-                ).execute()
-            except Exception as e:
-                print("upload error:", repr(e))
-                path = None
-            try:
-                if not HF_TOKEN:
-                    raise RuntimeError("HF_TOKEN em falta")
+                if not HF_TOKEN and not llm.GROQ_READY:
+                    raise RuntimeError("sem modelo de visão configurado")
                 analysis = hf_service.describe_image(body.image, text)
             except Exception as e:
-                print("vision failed:", repr(e))
+                print("vision failed:", repr(e)[:300])
                 analysis = "(não foi possível analisar a imagem; diz ao utilizador que a análise falhou e pede para tentar de novo)"
-            attachments = [{"kind": "image", "path": path, "analysis": analysis}]
+            attachments.append({"kind": "image", "path": path, "analysis": analysis})
+
+        # --- PDF ---
+        if pdf_bytes:
+            yield sse({"type": "status", "text": "A ler o documento…"})
+            path = store_upload(uid, cid, "pdf", pdf_bytes, "application/pdf", "pdf")
+            doc = pdf_text(pdf_bytes, DOC_CHARS)
+            if not doc:
+                doc = "(não foi possível extrair texto deste PDF; pode ser um scan/imagem ou estar protegido. Diz isso ao utilizador.)"
+            attachments.append(
+                {"kind": "pdf", "path": path, "name": (body.pdf_name or "documento.pdf")[:120], "text": doc}
+            )
 
         db.table("messages").insert(
             {
@@ -321,26 +376,33 @@ def chat(body: ChatIn, user=Depends(current_user)):
                 "role": "user",
                 "content": text,
                 "language": lang,
-                "attachments": attachments,
+                "attachments": attachments or None,
             }
         ).execute()
 
-        # --- pesquisa web ---
+        # --- router: pesquisa web + acções (lembretes, tarefas, compras) ---
         sources: list[dict] = []
-        if TAVILY_API_KEY and not image_bytes:
-            try:
-                decision = llm.complete_json(
-                    SEARCH_DECISION_PROMPT.format(today=today),
-                    json.dumps({"recent": hist[-4:], "message": text}, ensure_ascii=False),
-                )
-                if decision.get("search") and decision.get("query"):
-                    yield sse({"type": "status", "text": "A pesquisar na web…"})
-                    sources = tavily_search(str(decision["query"]))
-                    if sources:
-                        yield sse({"type": "sources", "sources": [{"title": s["title"], "url": s["url"]} for s in sources]})
-            except Exception as e:  # pesquisa é opcional: nunca bloqueia a resposta
-                print("search error:", repr(e))
-                sources = []
+        done_actions: list[dict] = []
+        try:
+            has_file = bool(image_bytes or pdf_bytes)
+            decision = actions.route(text, hist[-4:], tz, tz_name, allow_search=bool(TAVILY_API_KEY) and not has_file)
+            done_actions = actions.run_actions(uid, decision["actions"], tz)
+            if done_actions:
+                yield sse({"type": "actions", "actions": done_actions})
+            if decision["search"] and decision["query"]:
+                yield sse({"type": "status", "text": "A pesquisar na web…"})
+                sources = tavily_search(decision["query"])
+                if sources:
+                    yield sse({"type": "sources", "sources": [{"title": s["title"], "url": s["url"]} for s in sources]})
+        except Exception as e:  # router/pesquisa são opcionais: nunca bloqueiam a resposta
+            print("router error:", repr(e)[:300])
+            sources = []
+
+        try:
+            agenda = actions.agenda_text(uid, tz)
+        except Exception as e:
+            print("agenda error:", repr(e)[:300])
+            agenda = ""
 
         system = build_system_prompt(
             name=prof.get("display_name"),
@@ -349,8 +411,11 @@ def chat(body: ChatIn, user=Depends(current_user)):
             memories=memories,
             sources=sources,
             today=today,
+            agenda=agenda or None,
+            actions_note=actions.actions_note(done_actions) or None,
         )
-        messages = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": with_analysis(text, analysis)}]
+        user_content = with_context(text, attachments, DOC_CHARS)
+        messages = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": user_content}]
 
         parts: list[str] = []
         try:
@@ -358,7 +423,7 @@ def chat(body: ChatIn, user=Depends(current_user)):
                 parts.append(piece)
                 yield sse({"type": "delta", "text": piece})
         except Exception as e:
-            print("llm error:", repr(e))
+            print("llm error:", repr(e)[:300])
             yield sse({"type": "error", "text": "Não consegui gerar a resposta. Tenta novamente."})
             if not parts:
                 return
@@ -377,14 +442,14 @@ def chat(body: ChatIn, user=Depends(current_user)):
             ).execute()
             db.table("conversations").update({"updated_at": now_iso()}).eq("id", cid).execute()
         except Exception as e:
-            print("save error:", repr(e))
+            print("save error:", repr(e)[:300])
 
         yield sse({"type": "done", "conversation_id": cid})
 
         try:
             mem.extract_and_save(uid, cid, text, memories)
         except Exception as e:
-            print("memory error:", repr(e))
+            print("memory error:", repr(e)[:300])
 
     return StreamingResponse(
         gen(),

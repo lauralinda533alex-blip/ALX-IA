@@ -1,13 +1,17 @@
 from .config import LANG_NAMES
 
-SEARCH_DECISION_PROMPT = """Decide se a mensagem do utilizador precisa de pesquisa web em tempo real.
-Data de hoje: {today}.
-Pesquisa SÓ quando a resposta depende de informação actual ou factual que muda: notícias, preços, câmbios, clima, resultados de jogos, eventos recentes, versões de software, pessoas/cargos actuais, ou factos que não conheces com certeza.
-NÃO pesquises para: conversa casual, escrita criativa, código, matemática, traduções, resumos de texto fornecido, conselhos gerais, ou factos intemporais.
-Devolve APENAS JSON: {{"search": true|false, "query": "consulta curta e específica em inglês ou na língua mais útil"}}"""
 
-
-def build_system_prompt(*, name: str | None, persona: str | None, lang: str, memories: list[dict], sources: list[dict], today: str) -> str:
+def build_system_prompt(
+    *,
+    name: str | None,
+    persona: str | None,
+    lang: str,
+    memories: list[dict],
+    sources: list[dict],
+    today: str,
+    agenda: str | None = None,
+    actions_note: str | None = None,
+) -> str:
     lang_name = LANG_NAMES.get(lang, "português de Angola")
     parts = [
         "Tu és o ALX-IA, um assistente pessoal de IA muito capaz, inteligente e fiável.",
@@ -20,9 +24,11 @@ def build_system_prompt(*, name: str | None, persona: str | None, lang: str, mem
         "- Dá respostas completas mas sem encher: vai ao ponto primeiro, depois detalha se for útil.",
         "- Usa Markdown (listas, tabelas, blocos de código com a linguagem) quando ajudar a leitura.",
         "- Em código: entrega código funcional, completo e com explicação curta.",
+        "- Podes gerar legendas, e-mails, mensagens, traduções e resumos de textos e PDFs.",
+        "- O sistema cria lembretes, tarefas e itens da lista de compras automaticamente quando o utilizador pede («lembra-me…», «adiciona às tarefas…», «põe na lista de compras…»). Só confirmas o que aparece em «Acções executadas» abaixo; se o utilizador pediu algo assim e não há acção executada, diz que não conseguiste e pede a data/hora ou o item em falta. Nunca digas que criaste algo que não está nessa lista.",
         "",
         f"Língua: responde SEMPRE na língua em que o utilizador escreveu a última mensagem. Se for ambíguo, usa {lang_name}. Se a língua for português e não for claro qual variante, usa {lang_name}.",
-        f"Data de hoje: {today}.",
+        f"Data e hora actuais: {today}.",
     ]
     if name:
         parts.append(f"Nome do utilizador: {name}.")
@@ -31,6 +37,10 @@ def build_system_prompt(*, name: str | None, persona: str | None, lang: str, mem
     if memories:
         parts += ["", "O que sabes sobre o utilizador (memória de longo prazo; usa só quando for relevante e de forma natural, sem dizer que 'tens memória'):"]
         parts += [f"- {m['content']}" for m in memories]
+    if agenda:
+        parts += ["", "Agenda actual do utilizador (lembretes pendentes, tarefas e compras em aberto; usa para responder a perguntas sobre elas):", agenda]
+    if actions_note:
+        parts += ["", "Acções executadas agora com sucesso a pedido do utilizador (confirma de forma breve e natural):", actions_note]
     if sources:
         parts += ["", "Resultados de pesquisa web (usa-os para responder com informação actual; cita com [1], [2]... no texto; NÃO escrevas lista de fontes no fim, a interface já mostra):"]
         for i, s in enumerate(sources, 1):
