@@ -1,5 +1,8 @@
+import base64
 import datetime as dt
 import json
+import re
+import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,8 +10,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from services import groq_service as llm
+from services import hf_service
 from services import memory as mem
-from services.config import ALLOWED_EMAILS, FRONTEND_URL, LANG_NAMES, TAVILY_API_KEY
+from services.config import ALLOWED_EMAILS, FRONTEND_URL, HF_TOKEN, LANG_NAMES, TAVILY_API_KEY
 from services.prompts import SEARCH_DECISION_PROMPT, build_system_prompt
 from services.supabase_client import db, get_user
 from services.tavily_service import tavily_search
@@ -22,6 +26,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+BUCKET = "uploads"
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 
 # ---------- auth ----------
@@ -48,11 +56,34 @@ def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
+def parse_image(data_url: str) -> tuple[str, bytes]:
+    m = re.match(r"^data:(image/(?:jpeg|png|webp));base64,(.+)$", data_url, re.S)
+    if not m:
+        raise HTTPException(400, "Imagem inválida (usa JPG, PNG ou WEBP)")
+    try:
+        raw = base64.b64decode(m.group(2), validate=False)
+    except Exception:
+        raise HTTPException(400, "Imagem inválida")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Imagem demasiado grande (máx. 8 MB)")
+    return m.group(1), raw
+
+
+def signed_url(path: str) -> str | None:
+    try:
+        res = db.storage.from_(BUCKET).create_signed_url(path, 3600)
+        return res.get("signedURL") or res.get("signedUrl")
+    except Exception as e:
+        print("signed url error:", repr(e))
+        return None
+
+
 # ---------- schemas ----------
 class ChatIn(BaseModel):
     conversation_id: str | None = None
-    message: str
+    message: str = ""
     language: str | None = None
+    image: str | None = None  # data URL (jpeg/png/webp)
 
 
 class TitleIn(BaseModel):
@@ -138,15 +169,21 @@ def delete_conversation(cid: str, user=Depends(current_user)):
 @app.get("/api/conversations/{cid}/messages")
 def list_messages(cid: str, user=Depends(current_user)):
     owned_conversation(cid, user.id)
-    return (
+    rows = (
         db.table("messages")
-        .select("id,role,content,sources,created_at")
+        .select("id,role,content,sources,attachments,created_at")
         .eq("conversation_id", cid)
         .eq("user_id", user.id)
         .order("created_at")
         .execute()
         .data
     )
+    for r in rows:
+        atts = r.pop("attachments", None) or []
+        img = next((a for a in atts if a.get("kind") == "image" and a.get("path")), None)
+        if img:
+            r["image_url"] = signed_url(img["path"])
+    return rows
 
 
 # ---------- memories ----------
@@ -193,10 +230,20 @@ def delete_memory(mid: str, user=Depends(current_user)):
 
 
 # ---------- chat (streaming SSE) ----------
+def with_analysis(text: str, analysis: str | None) -> str:
+    if not analysis:
+        return text
+    return f"{text}\n\n[Imagem anexada — análise automática (usa como se tivesses visto a imagem):\n{analysis}\n]"
+
+
 @app.post("/api/chat")
 def chat(body: ChatIn, user=Depends(current_user)):
     uid = user.id
     text = body.message.strip()
+    image_mime = image_bytes = None
+    if body.image:
+        image_mime, image_bytes = parse_image(body.image)
+        text = text or "Descreve esta imagem e lê qualquer texto que apareça nela."
     if not text:
         raise HTTPException(400, "Mensagem vazia")
 
@@ -211,7 +258,7 @@ def chat(body: ChatIn, user=Depends(current_user)):
 
     hist_rows = (
         db.table("messages")
-        .select("role,content")
+        .select("role,content,attachments")
         .eq("conversation_id", cid)
         .eq("user_id", uid)
         .order("created_at", desc=True)
@@ -220,20 +267,67 @@ def chat(body: ChatIn, user=Depends(current_user)):
         .data
         or []
     )
-    hist = [{"role": r["role"], "content": r["content"]} for r in reversed(hist_rows) if r["role"] in ("user", "assistant")]
+    hist = []
+    for r in reversed(hist_rows):
+        if r["role"] not in ("user", "assistant"):
+            continue
+        content = r["content"]
+        if r["role"] == "user":
+            img = next((a for a in (r.get("attachments") or []) if a.get("analysis")), None)
+            if img:
+                content = with_analysis(content, img["analysis"])
+        hist.append({"role": r["role"], "content": content})
+
     memories = mem.load(uid)
-
-    db.table("messages").insert(
-        {"conversation_id": cid, "user_id": uid, "role": "user", "content": text, "language": lang}
-    ).execute()
-
     today = dt.datetime.now(dt.timezone.utc).strftime("%A, %d/%m/%Y")
 
     def gen():
         yield sse({"type": "start", "conversation_id": cid})
 
+        # --- visão ---
+        analysis = None
+        attachments = None
+        if image_bytes:
+            yield sse({"type": "status", "text": "A analisar a imagem…"})
+            path = f"{uid}/{uuid.uuid4().hex}.{EXT[image_mime]}"
+            try:
+                db.storage.from_(BUCKET).upload(path, image_bytes, {"content-type": image_mime})
+                db.table("uploads").insert(
+                    {
+                        "user_id": uid,
+                        "conversation_id": cid,
+                        "kind": "image",
+                        "storage_path": path,
+                        "mime_type": image_mime,
+                        "size_bytes": len(image_bytes),
+                    }
+                ).execute()
+            except Exception as e:
+                print("upload error:", repr(e))
+                path = None
+            try:
+                if not HF_TOKEN:
+                    raise RuntimeError("HF_TOKEN em falta")
+                analysis = hf_service.describe_image(body.image, text)
+            except Exception as e:
+                print("vision failed:", repr(e))
+                analysis = "(não foi possível analisar a imagem; diz ao utilizador que a análise falhou e pede para tentar de novo)"
+            attachments = [{"kind": "image", "path": path, "analysis": analysis}]
+
+        db.table("messages").insert(
+            {
+                "conversation_id": cid,
+                "user_id": uid,
+                "role": "user",
+                "content": text,
+                "language": lang,
+                "attachments": attachments,
+            }
+        ).execute()
+
+        # --- pesquisa web ---
         sources: list[dict] = []
-        if TAVILY_API_KEY:
+        if TAVILY_API_KEY and not image_bytes:
             try:
                 decision = llm.complete_json(
                     SEARCH_DECISION_PROMPT.format(today=today),
@@ -256,7 +350,7 @@ def chat(body: ChatIn, user=Depends(current_user)):
             sources=sources,
             today=today,
         )
-        messages = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": text}]
+        messages = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": with_analysis(text, analysis)}]
 
         parts: list[str] = []
         try:
