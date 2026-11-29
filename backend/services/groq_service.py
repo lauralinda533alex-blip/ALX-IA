@@ -6,6 +6,7 @@ from groq import Groq
 from .config import FALLBACK_MODEL, FAST_MODEL, GROQ_API_KEY, MAIN_MODEL
 
 client = Groq(api_key=GROQ_API_KEY)
+GROQ_READY = bool(GROQ_API_KEY)
 
 
 def _extra(model: str, effort: str) -> dict:
@@ -52,7 +53,7 @@ def _parse_json(text: str) -> dict:
 
 
 def complete_json(system: str, user: str, model: str | None = None) -> dict:
-    """Chamada rápida que devolve JSON (decisões de tools, extração de memórias)."""
+    """Chamada rápida que devolve JSON (router de acções, extração de memórias)."""
     models = [model] if model else [FAST_MODEL, FALLBACK_MODEL]
     msgs = [
         {"role": "system", "content": system + "\nResponde apenas com JSON válido."},
@@ -73,6 +74,6 @@ def complete_json(system: str, user: str, model: str | None = None) -> dict:
                 )
                 return _parse_json(res.choices[0].message.content or "{}")
             except Exception as e:
-                print(f"groq json error ({m}, json_mode={use_json_mode}):", repr(e))
+                print(f"groq json error ({m}, json_mode={use_json_mode}):", repr(e)[:300])
                 last = e
     raise last or RuntimeError("sem modelo disponível")

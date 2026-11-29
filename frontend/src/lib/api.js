@@ -2,12 +2,13 @@ import { supabase } from "./supabase";
 
 const API = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
 
-async function authHeaders() {
+async function token() {
   const { data } = await supabase.auth.getSession();
-  return {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${data.session?.access_token}`,
-  };
+  return data.session?.access_token;
+}
+
+async function authHeaders() {
+  return { "Content-Type": "application/json", Authorization: `Bearer ${await token()}` };
 }
 
 export async function api(path, opts = {}) {
@@ -17,6 +18,20 @@ export async function api(path, opts = {}) {
   });
   if (!res.ok) throw new Error((await res.text()) || res.statusText);
   return res.status === 204 ? null : res.json();
+}
+
+// Envia áudio (gravado ou ficheiro) para transcrição. Devolve { text }.
+export async function uploadAudio(blob, filename, language) {
+  const fd = new FormData();
+  fd.append("file", blob, filename);
+  if (language) fd.append("language", language);
+  const res = await fetch(API + "/api/transcribe", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${await token()}` },
+    body: fd,
+  });
+  if (!res.ok) throw new Error((await res.text()) || "Erro na transcrição");
+  return res.json();
 }
 
 // Lê o stream SSE do /api/chat e chama onEvent para cada evento.
