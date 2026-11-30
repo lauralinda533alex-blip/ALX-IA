@@ -11,8 +11,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from pypdf import PdfReader
 
-from routers import productivity, voice
-from services import actions
+from routers import jobs, productivity, voice
+from services import actions, agent
 from services import groq_service as llm
 from services import hf_service
 from services import memory as mem
@@ -33,6 +33,7 @@ app.add_middleware(
 )
 app.include_router(productivity.router)
 app.include_router(voice.router)
+app.include_router(jobs.router)
 
 BUCKET = "uploads"
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -40,6 +41,11 @@ MAX_PDF_BYTES = 10 * 1024 * 1024
 DOC_CHARS = 12000  # texto do PDF enviado ao modelo no pedido actual
 DOC_CHARS_HISTORY = 6000  # nas mensagens seguintes da mesma conversa
 EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+NO_ENV_NOTE = (
+    "O utilizador pediu algo que exige o ambiente de execução (Blender, Godot, scripts…), mas ele NÃO está configurado no servidor (falta o GITHUB_TOKEN). "
+    "Diz isso com honestidade e em poucas palavras. Podes, em alternativa, dar o código e os passos para ele correr por conta própria."
+)
 
 
 def sse(obj: dict) -> str:
@@ -245,6 +251,9 @@ def list_messages(cid: str, user=Depends(current_user)):
         pdf = next((a for a in atts if a.get("kind") == "pdf"), None)
         if pdf:
             r["file_name"] = pdf.get("name") or "documento.pdf"
+        job = next((a for a in atts if a.get("kind") == "job"), None)
+        if job:
+            r["job"] = {k: v for k, v in job.items() if k != "kind"}
     return rows
 
 
@@ -328,12 +337,17 @@ def chat(body: ChatIn, user=Depends(current_user)):
         or []
     )
     hist = []
+    prev_job_id = None
     for r in reversed(hist_rows):
         if r["role"] not in ("user", "assistant"):
             continue
         content = r["content"]
         if r["role"] == "user":
             content = with_context(content, r.get("attachments"), DOC_CHARS_HISTORY)
+        else:
+            j = next((a for a in (r.get("attachments") or []) if a.get("kind") == "job"), None)
+            if j and j.get("id"):
+                prev_job_id = j["id"]  # o mais recente fica no fim
         hist.append({"role": r["role"], "content": content})
 
     memories = mem.load(uid)
@@ -398,11 +412,43 @@ def chat(body: ChatIn, user=Depends(current_user)):
             print("router error:", repr(e)[:300])
             sources = []
 
+        # --- ambiente de execução (Blender, Godot, scripts...) ---
+        job_note = None
+        job_info = None
+        try:
+            wants_build = (not done_actions) and agent.wants_build(text, hist[-4:], bool(prev_job_id))
+        except Exception as e:
+            print("build detect error:", repr(e)[:300])
+            wants_build = False
+        if wants_build:
+            if not agent.enabled():
+                job_note = NO_ENV_NOTE
+            else:
+                runner = agent.run(uid=uid, request=text, history=hist[-6:], previous_job_id=prev_job_id)
+                result: dict = {}
+                try:
+                    while True:
+                        yield sse(next(runner))
+                except StopIteration as stop:
+                    result = stop.value or {}
+                except Exception as e:
+                    print("agent error:", repr(e)[:300])
+                    result = {
+                        "job": None,
+                        "note": "A execução falhou por um erro interno do servidor. Explica com honestidade ao utilizador e sugere tentar de novo.",
+                    }
+                job_info = result.get("job")
+                job_note = result.get("note")
+                if job_info:
+                    yield sse({"type": "job_result", "job": job_info})
+
         try:
             agenda = actions.agenda_text(uid, tz)
         except Exception as e:
             print("agenda error:", repr(e)[:300])
             agenda = ""
+
+        yield sse({"type": "status", "text": "A escrever a resposta…"}) if job_note else ""
 
         system = build_system_prompt(
             name=prof.get("display_name"),
@@ -413,6 +459,7 @@ def chat(body: ChatIn, user=Depends(current_user)):
             today=today,
             agenda=agenda or None,
             actions_note=actions.actions_note(done_actions) or None,
+            job_note=job_note,
         )
         user_content = with_context(text, attachments, DOC_CHARS)
         messages = [{"role": "system", "content": system}] + hist + [{"role": "user", "content": user_content}]
@@ -438,6 +485,7 @@ def chat(body: ChatIn, user=Depends(current_user)):
                     "content": answer,
                     "language": lang,
                     "sources": [{"title": s["title"], "url": s["url"]} for s in sources] or None,
+                    "attachments": [{"kind": "job", **job_info}] if job_info else None,
                 }
             ).execute()
             db.table("conversations").update({"updated_at": now_iso()}).eq("id", cid).execute()
