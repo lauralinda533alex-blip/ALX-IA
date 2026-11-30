@@ -79,6 +79,9 @@ export default function ChatView({ conversationId, language, onCreated, onChange
   const [rec, setRec] = useState(null);
   const [transcribing, setTranscribing] = useState(false);
   const [speaking, setSpeaking] = useState(null);
+  const [jobs, setJobs] = useState([]); // trabalhos em segundo plano desta conversa
+  const [pollKey, setPollKey] = useState(0);
+  const hadJobs = useRef(false);
   const skipLoad = useRef(false);
   const bottom = useRef(null);
   const fileRef = useRef(null);
@@ -88,6 +91,28 @@ export default function ChatView({ conversationId, language, onCreated, onChange
     if (!conversationId) { setMessages([]); return; }
     api(`/api/conversations/${conversationId}/messages`).then(setMessages).catch(console.error);
   }, [conversationId]);
+
+  // Trabalhos em segundo plano: ao abrir a conversa (e enquanto houver um em curso) vai vendo o estado.
+  // Quando termina, recarrega as mensagens: a resposta com os ficheiros já lá está.
+  useEffect(() => {
+    if (!conversationId) { setJobs([]); hadJobs.current = false; return; }
+    let alive = true;
+    let timer;
+    const tick = async () => {
+      let list = [];
+      try { list = await api(`/api/conversations/${conversationId}/jobs`); } catch { /* API a acordar */ }
+      if (!alive) return;
+      setJobs(list);
+      if (hadJobs.current && list.length === 0) {
+        api(`/api/conversations/${conversationId}/messages`).then((m) => alive && setMessages(m)).catch(console.error);
+        onChanged();
+      }
+      hadJobs.current = list.length > 0;
+      if (list.length > 0) timer = setTimeout(tick, 5000);
+    };
+    tick();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [conversationId, pollKey]);
 
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, status]);
   useEffect(() => () => window.speechSynthesis?.cancel(), []);
@@ -197,7 +222,7 @@ export default function ChatView({ conversationId, language, onCreated, onChange
           if (ev.type === "status") setStatus(ev.text);
           if (ev.type === "sources") patchLast((x) => ({ ...x, sources: ev.sources }));
           if (ev.type === "actions") patchLast((x) => ({ ...x, actions: ev.actions }));
-          if (ev.type === "job_result") patchLast((x) => ({ ...x, job: ev.job }));
+          if (ev.type === "job_started") setPollKey((k) => k + 1);
           if (ev.type === "delta") { setStatus(""); patchLast((x) => ({ ...x, content: x.content + ev.text })); }
           if (ev.type === "error") patchLast((x) => ({ ...x, content: x.content || `⚠️ ${ev.text}` }));
         }
@@ -209,6 +234,7 @@ export default function ChatView({ conversationId, language, onCreated, onChange
       setBusy(false);
       setStatus("");
       onChanged();
+      setPollKey((k) => k + 1);
     }
   }
 
@@ -246,6 +272,15 @@ export default function ChatView({ conversationId, language, onCreated, onChange
                 )}
               </div>
             )
+          )}
+          {jobs.length > 0 && (
+            <div className="flex items-center gap-3 rounded-xl border border-indigo-400/30 bg-indigo-500/10 px-4 py-3 text-sm">
+              <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-indigo-400" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate">{jobs[0].status_text || "A trabalhar…"}</div>
+                <div className="text-xs text-white/50">Em segundo plano. Podes sair: o resultado aparece nesta conversa.</div>
+              </div>
+            </div>
           )}
           <div ref={bottom} />
         </div>
