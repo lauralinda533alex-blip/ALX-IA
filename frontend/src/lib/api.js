@@ -20,6 +20,15 @@ export async function api(path, opts = {}) {
   return res.status === 204 ? null : res.json();
 }
 
+// Ficheiro gerado por um job do ambiente de execução (o repositório é privado: passa pela API).
+export async function fetchJobFile(jobId, path) {
+  const res = await fetch(`${API}/api/jobs/${jobId}/file?path=${encodeURIComponent(path)}`, {
+    headers: { Authorization: `Bearer ${await token()}` },
+  });
+  if (!res.ok) throw new Error("Ficheiro indisponível");
+  return res.blob();
+}
+
 // Envia áudio (gravado ou ficheiro) para transcrição. Devolve { text }.
 export async function uploadAudio(blob, filename, language) {
   const fd = new FormData();

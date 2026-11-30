@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, streamChat, uploadAudio } from "../lib/api";
 import Markdown from "./Markdown.jsx";
+import JobCard from "./JobCard.jsx";
 
 const TTS_LANG = { "pt-AO": "pt-PT", "pt-BR": "pt-BR", en: "en-US", fr: "fr-FR", es: "es-ES" };
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -196,6 +197,7 @@ export default function ChatView({ conversationId, language, onCreated, onChange
           if (ev.type === "status") setStatus(ev.text);
           if (ev.type === "sources") patchLast((x) => ({ ...x, sources: ev.sources }));
           if (ev.type === "actions") patchLast((x) => ({ ...x, actions: ev.actions }));
+          if (ev.type === "job_result") patchLast((x) => ({ ...x, job: ev.job }));
           if (ev.type === "delta") { setStatus(""); patchLast((x) => ({ ...x, content: x.content + ev.text })); }
           if (ev.type === "error") patchLast((x) => ({ ...x, content: x.content || `⚠️ ${ev.text}` }));
         }
@@ -218,7 +220,7 @@ export default function ChatView({ conversationId, language, onCreated, onChange
             <div className="pt-24 text-center text-white/40">
               <div className="text-3xl font-semibold text-white/80">Olá 👋</div>
               <p className="mt-2">Pergunta-me qualquer coisa, envia uma imagem, um PDF ou fala comigo 🎤</p>
-              <p className="mt-1 text-sm">Ex.: «lembra-me amanhã às 9h de ligar ao João» ou «põe leite e pão nas compras»</p>
+              <p className="mt-1 text-sm">Ex.: «lembra-me amanhã às 9h de ligar ao João» ou «faz um render de um cubo no Blender»</p>
             </div>
           )}
           {messages.map((m, i) =>
@@ -233,6 +235,7 @@ export default function ChatView({ conversationId, language, onCreated, onChange
             ) : (
               <div key={i}>
                 <Actions actions={m.actions} />
+                <JobCard job={m.job} />
                 {m.content ? <Markdown>{m.content}</Markdown> : <span className="text-white/40">{status || "A pensar…"}</span>}
                 <Sources sources={m.sources} />
                 {m.content && (
@@ -262,6 +265,7 @@ export default function ChatView({ conversationId, language, onCreated, onChange
           {(rec || transcribing) && (
             <div className="mb-2 text-sm text-amber-300">{rec ? "🔴 A gravar… toca no microfone para parar" : "A transcrever o áudio…"}</div>
           )}
+          {busy && status && <div className="mb-2 text-sm text-white/50">{status}</div>}
           <div className="flex items-end gap-2">
             <input ref={fileRef} type="file" accept="image/*,application/pdf,audio/*" onChange={pickFile} className="hidden" />
             <button onClick={() => fileRef.current?.click()} disabled={busy || !!rec} title="Anexar imagem, PDF ou áudio" className="h-[44px] rounded-xl bg-white/10 px-3 hover:bg-white/20 disabled:opacity-40">📎</button>
