@@ -3,6 +3,7 @@ import datetime as dt
 import io
 import json
 import re
+import threading
 import uuid
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -12,7 +13,7 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 
 from routers import jobs, productivity, voice
-from services import actions, agent
+from services import actions, agent, agent_jobs
 from services import groq_service as llm
 from services import hf_service
 from services import memory as mem
@@ -35,6 +36,13 @@ app.include_router(productivity.router)
 app.include_router(voice.router)
 app.include_router(jobs.router)
 
+
+@app.on_event("startup")
+def _resume_background_jobs():
+    # retoma trabalhos que ficaram a meio (reinício, deploy, servidor que adormeceu)
+    threading.Thread(target=agent_jobs.resume_all, daemon=True).start()
+
+
 BUCKET = "uploads"
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_PDF_BYTES = 10 * 1024 * 1024
@@ -46,6 +54,19 @@ NO_ENV_NOTE = (
     "O utilizador pediu algo que exige o ambiente de execução (Blender, Godot, scripts…), mas ele NÃO está configurado no servidor (falta o GITHUB_TOKEN). "
     "Diz isso com honestidade e em poucas palavras. Podes, em alternativa, dar o código e os passos para ele correr por conta própria."
 )
+STARTED_NOTE = (
+    "Acabaste de iniciar, EM SEGUNDO PLANO, um trabalho no ambiente de execução para o pedido do utilizador (escrever o código, executar no Blender/Godot/etc. e corrigir erros se for preciso). "
+    "Demora normalmente 2 a 6 minutos. Responde em 2 a 3 frases curtas: diz o que vais fazer, que ele pode fechar a app e que o resultado (os ficheiros) aparece nesta mesma conversa quando acabar. "
+    "NÃO inventes resultados e NÃO digas que já terminou."
+)
+
+
+def busy_note(active: list[dict]) -> str:
+    j = active[0]
+    return (
+        f"Já existe um trabalho em curso no ambiente de execução («{j.get('title') or 'a preparar'}»: {j.get('status_text') or 'a trabalhar'}). "
+        "Diz ao utilizador, em 1 ou 2 frases, que espere esse terminar (o resultado aparece na conversa onde o pediu) antes de pedir outro."
+    )
 
 
 def sse(obj: dict) -> str:
@@ -412,43 +433,35 @@ def chat(body: ChatIn, user=Depends(current_user)):
             print("router error:", repr(e)[:300])
             sources = []
 
-        # --- ambiente de execução (Blender, Godot, scripts...) ---
+        # --- ambiente de execução: arranca em SEGUNDO PLANO (Blender, Godot, scripts...) ---
         job_note = None
-        job_info = None
         try:
             wants_build = (not done_actions) and agent.wants_build(text, hist[-4:], bool(prev_job_id))
         except Exception as e:
             print("build detect error:", repr(e)[:300])
             wants_build = False
         if wants_build:
-            if not agent.enabled():
-                job_note = NO_ENV_NOTE
-            else:
-                runner = agent.run(uid=uid, request=text, history=hist[-6:], previous_job_id=prev_job_id)
-                result: dict = {}
-                try:
-                    while True:
-                        yield sse(next(runner))
-                except StopIteration as stop:
-                    result = stop.value or {}
-                except Exception as e:
-                    print("agent error:", repr(e)[:300])
-                    result = {
-                        "job": None,
-                        "note": "A execução falhou por um erro interno do servidor. Explica com honestidade ao utilizador e sugere tentar de novo.",
-                    }
-                job_info = result.get("job")
-                job_note = result.get("note")
-                if job_info:
-                    yield sse({"type": "job_result", "job": job_info})
+            try:
+                if not agent.enabled():
+                    job_note = NO_ENV_NOTE
+                else:
+                    active = agent_jobs.active_for_user(uid)
+                    if active:
+                        job_note = busy_note(active)
+                    else:
+                        row = agent_jobs.create(uid, cid, text, lang, tz_name, prev_job_id)
+                        agent_jobs.kick(row["id"])
+                        yield sse({"type": "job_started", "job_id": row["id"]})
+                        job_note = STARTED_NOTE
+            except Exception as e:
+                print("job start error:", repr(e)[:300])
+                job_note = "Não consegui iniciar o trabalho em segundo plano por um erro interno. Diz isso com honestidade e sugere tentar de novo."
 
         try:
             agenda = actions.agenda_text(uid, tz)
         except Exception as e:
             print("agenda error:", repr(e)[:300])
             agenda = ""
-
-        yield sse({"type": "status", "text": "A escrever a resposta…"}) if job_note else ""
 
         system = build_system_prompt(
             name=prof.get("display_name"),
@@ -485,7 +498,6 @@ def chat(body: ChatIn, user=Depends(current_user)):
                     "content": answer,
                     "language": lang,
                     "sources": [{"title": s["title"], "url": s["url"]} for s in sources] or None,
-                    "attachments": [{"kind": "job", **job_info}] if job_info else None,
                 }
             ).execute()
             db.table("conversations").update({"updated_at": now_iso()}).eq("id", cid).execute()

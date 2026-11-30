@@ -2,11 +2,17 @@ import mimetypes
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
+from pydantic import BaseModel
 
-from services import agent
+from services import agent, agent_jobs
 from services.auth import current_user
+from services.supabase_client import db
 
 router = APIRouter(prefix="/api")
+
+
+class NotifyIn(BaseModel):
+    job_id: str
 
 
 @router.get("/jobs/{job_id}/file")
@@ -33,3 +39,20 @@ def job_file(job_id: str, path: str, user=Depends(current_user)):
         media_type=mime,
         headers={"Content-Disposition": f'inline; filename="{name}"', "Cache-Control": "private, max-age=3600"},
     )
+
+
+@router.get("/conversations/{cid}/jobs")
+def conversation_jobs(cid: str, user=Depends(current_user)):
+    """Trabalhos em curso nesta conversa (e retoma os que ficaram a meio)."""
+    rows = db.table("conversations").select("id").eq("id", cid).eq("user_id", user.id).limit(1).execute().data
+    if not rows:
+        raise HTTPException(404, "Conversa não encontrada")
+    return agent_jobs.active_for_conversation(user.id, cid)
+
+
+@router.post("/jobs/notify")
+def job_notify(body: NotifyIn):
+    """O GitHub Actions chama isto quando um job termina. Não precisa de autenticação: só retoma um trabalho
+    que já existe (os resultados são sempre lidos do repositório, nunca deste pedido)."""
+    agent_jobs.notify(body.job_id)
+    return {"ok": True}
